@@ -1,0 +1,32 @@
+# .github/workflows/local-runner-example.yml
+# Example workflow that targets the local self-hosted runner
+
+name: Local Runner Example
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # Target your local runner using the labels set in RUNNER_LABELS
+    runs-on: [self-hosted, local, docker]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner info
+        run: |
+          echo "Running on: $(hostname)"
+          echo "OS: $(uname -a)"
+          echo "Docker: $(docker --version)"
+
+      - name: Run a build step
+        run: echo "Hello from your local runner!"
+
+      - name: Docker-in-Docker example
+        run: |
+          docker run --rm hello-world

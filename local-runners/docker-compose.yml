@@ -1,0 +1,40 @@
+version: "3.8"
+
+services:
+  gh-runner:
+    build:
+      context: .
+      args:
+        RUNNER_VERSION: "2.321.0"
+    image: gh-local-runner:latest
+    environment:
+      # Required: your repo or org URL
+      # e.g. https://github.com/your-org/your-repo
+      - GITHUB_URL=${GITHUB_URL}
+      # Required: runner registration token (see README for how to get it)
+      - RUNNER_TOKEN=${RUNNER_TOKEN}
+      # Optional overrides
+      - RUNNER_NAME=${RUNNER_NAME:-local-runner-1}
+      - RUNNER_LABELS=${RUNNER_LABELS:-local,docker,mac}
+    volumes:
+      # Mount Docker socket so the runner can run Docker commands
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+  # Scale to multiple runners with profiles
+  gh-runner-2:
+    build:
+      context: .
+      args:
+        RUNNER_VERSION: "2.321.0"
+    image: gh-local-runner:latest
+    environment:
+      - GITHUB_URL=${GITHUB_URL}
+      - RUNNER_TOKEN=${RUNNER_TOKEN}
+      - RUNNER_NAME=${RUNNER_NAME:-local-runner-2}
+      - RUNNER_LABELS=${RUNNER_LABELS:-local,docker,mac}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    profiles:
+      - scale
