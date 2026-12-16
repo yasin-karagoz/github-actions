@@ -1,0 +1,189 @@
+# Reusable workflow: build a container image, scan it, generate an SBOM and,
+# only when asked to, push it to GHCR and sign it keylessly.
+#
+# Order matters: the image is built into the local Docker daemon, scanned and
+# inventoried first. Nothing that fails the scan is ever pushed. Signing uses
+# the workflow's GitHub OIDC token (Sigstore keyless), so there is no private
+# key to store or rotate.
+#
+# Callers that set push: true must grant the calling job
+#   permissions: { contents: read, packages: write, id-token: write }
+# because a reusable workflow cannot hold more permissions than its caller.
+name: container
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image repository without tag, e.g. ghcr.io/OWNER/NAME. Must be lowercase.
+        type: string
+        required: true
+      context:
+        description: Docker build context.
+        type: string
+        default: "."
+      dockerfile:
+        description: Dockerfile path, relative to the repository root.
+        type: string
+        default: Dockerfile
+      platform:
+        description: Single target platform (the image is loaded into the local daemon to be scanned).
+        type: string
+        default: linux/amd64
+      scan-severity:
+        description: Trivy severities that fail the build.
+        type: string
+        default: CRITICAL,HIGH
+      push:
+        description: Push the scanned image to the registry.
+        type: boolean
+        default: false
+      sign:
+        description: When pushing, sign the image and attach the SBOM as a signed attestation.
+        type: boolean
+        default: true
+      trivy-image:
+        description: Trivy container image.
+        type: string
+        default: aquasec/trivy:0.77.0
+      syft-image:
+        description: Syft container image.
+        type: string
+        default: anchore/syft:v1.57.2
+      cosign-version:
+        description: github.com/sigstore/cosign/v3 module version.
+        type: string
+        default: v3.1.6
+      artifact-name:
+        description: Name of the uploaded SBOM artifact (must be unique per workflow run).
+        type: string
+        default: sbom
+    outputs:
+      image:
+        description: Image reference with tag.
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        description: Registry digest of the pushed image (empty when push is false).
+        value: ${{ jobs.build.outputs.digest }}
+
+jobs:
+  build:
+    name: build / scan / sbom${{ inputs.push && ' / push' || '' }}${{ inputs.push && inputs.sign && ' / sign' || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      image: ${{ steps.ref.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      IMAGE: ${{ inputs.image }}
+      TRIVY_IMAGE: ${{ inputs.trivy-image }}
+      SYFT_IMAGE: ${{ inputs.syft-image }}
+      SEVERITY: ${{ inputs.scan-severity }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Image reference
+        id: ref
+        run: |
+          if [ "$IMAGE" != "${IMAGE,,}" ]; then
+            echo "::error::image must be lowercase: $IMAGE"
+            exit 1
+          fi
+          ref="${IMAGE}:sha-${GITHUB_SHA::12}"
+          echo "image=$ref" >> "$GITHUB_OUTPUT"
+          echo "Image: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platform }}
+          tags: ${{ steps.ref.outputs.image }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          load: true
+          push: false
+          provenance: false
+
+      - name: Scan with Trivy
+        env:
+          REF: ${{ steps.ref.outputs.image }}
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            "$TRIVY_IMAGE" image --no-progress --ignore-unfixed \
+            --severity "$SEVERITY" --exit-code 1 "$REF"
+
+      - name: Generate SBOM with Syft
+        env:
+          REF: ${{ steps.ref.outputs.image }}
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            "$SYFT_IMAGE" "docker:$REF" -o spdx-json > sbom.spdx.json
+          jq -r '"SBOM packages: \(.packages | length)"' sbom.spdx.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: sbom.spdx.json
+          retention-days: 30
+
+      - name: Log in to GHCR
+        if: inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        id: push
+        if: inputs.push
+        env:
+          REF: ${{ steps.ref.outputs.image }}
+        run: |
+          docker push "$REF" | tee push.log
+          digest=$(grep -oE 'digest: sha256:[a-f0-9]{64}' push.log | head -1 | cut -d' ' -f2)
+          if [ -z "$digest" ]; then
+            digest=$(docker buildx imagetools inspect "$REF" --format '{{ .Manifest.Digest }}')
+          fi
+          if [ -z "$digest" ]; then
+            echo "::error::could not determine the pushed digest"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Digest: \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install cosign
+        if: inputs.push && inputs.sign
+        env:
+          COSIGN_VERSION: ${{ inputs.cosign-version }}
+        run: |
+          go install "github.com/sigstore/cosign/v3/cmd/cosign@${COSIGN_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Sign and attest
+        if: inputs.push && inputs.sign
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+
+      - name: Verify signature
+        if: inputs.push && inputs.sign
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          # The certificate identity of a reusable workflow is the reusable
+          # workflow file itself, not the caller.
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp '^https://github\.com/.+/\.github/workflows/container\.yml@.+$' \
+            > /dev/null
+          echo "Signature verified." | tee -a "$GITHUB_STEP_SUMMARY"

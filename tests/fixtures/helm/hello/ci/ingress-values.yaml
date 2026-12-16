@@ -1,0 +1,4 @@
+replicas: 2
+ingress:
+  enabled: true
+  host: hello.example.test

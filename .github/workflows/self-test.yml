@@ -1,0 +1,67 @@
+# Exercises every reusable workflow in this repository against the fixtures
+# in tests/fixtures, exactly the way a consuming repository would call them.
+name: self-test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: self-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run actionlint (with shellcheck)
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$(go env GOPATH)/bin/actionlint" -color
+
+  terraform:
+    uses: ./.github/workflows/terraform.yml
+    with:
+      working-directory: tests/fixtures/terraform
+
+  helm:
+    uses: ./.github/workflows/helm.yml
+    with:
+      charts-dir: tests/fixtures/helm
+
+  go:
+    uses: ./.github/workflows/go.yml
+    with:
+      working-directory: tests/fixtures/go
+      artifact-name: coverage-fixture
+
+  container:
+    # Only pushes to main publish and sign the fixture image; every other run
+    # builds, scans and inventories it without touching the registry.
+    needs: go
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/container.yml
+    with:
+      image: ghcr.io/yasin-karagoz/github-actions/hello
+      context: tests/fixtures/go
+      dockerfile: tests/fixtures/go/Dockerfile
+      push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      artifact-name: sbom-hello
+
+  kind-e2e:
+    needs: helm
+    uses: ./.github/workflows/kind-e2e.yml
+    with:
+      script: tests/fixtures/kind/smoke.sh

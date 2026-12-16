@@ -1,0 +1,90 @@
+# Reusable workflow: create a throwaway Kind cluster, run an end-to-end script
+# against it, and keep the cluster logs when the script fails.
+name: kind-e2e
+
+on:
+  workflow_call:
+    inputs:
+      script:
+        description: Script to run, relative to the repository root. KUBECONFIG points at the Kind cluster.
+        type: string
+        required: true
+      cluster-config:
+        description: Optional Kind cluster config file.
+        type: string
+        default: ""
+      kind-version:
+        description: sigs.k8s.io/kind module version.
+        type: string
+        default: v0.33.0
+      node-image:
+        description: Kind node image (pin by digest).
+        type: string
+        default: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      go-version:
+        description: Go version used to install kind (and available to the script).
+        type: string
+        default: stable
+      timeout-minutes:
+        description: Job timeout.
+        type: number
+        default: 30
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: kind e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      CLUSTER: e2e
+      KIND_VERSION: ${{ inputs.kind-version }}
+      NODE_IMAGE: ${{ inputs.node-image }}
+      CLUSTER_CONFIG: ${{ inputs.cluster-config }}
+      SCRIPT: ${{ inputs.script }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go-version }}
+          cache: false
+
+      - name: Install kind
+        run: |
+          go install "sigs.k8s.io/kind@${KIND_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Create cluster
+        run: |
+          args=(--name "$CLUSTER" --image "$NODE_IMAGE" --wait 180s)
+          if [ -n "$CLUSTER_CONFIG" ]; then args+=(--config "$CLUSTER_CONFIG"); fi
+          kind create cluster "${args[@]}"
+          kubectl get nodes -o wide
+
+      - name: Run e2e script
+        run: |
+          chmod +x "$SCRIPT"
+          "$SCRIPT"
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -50 || true
+          kind export logs --name "$CLUSTER" ./kind-logs || true
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: kind-logs-${{ github.run_attempt }}
+          path: kind-logs
+          retention-days: 7
+
+      - name: Delete cluster
+        if: always()
+        run: kind delete cluster --name "$CLUSTER" || true

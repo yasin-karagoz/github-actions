@@ -1,0 +1,115 @@
+# Reusable workflow: lint every Helm chart under a directory, render it with
+# its default values and with every ci/*-values.yaml file, and validate the
+# rendered manifests against the Kubernetes OpenAPI schemas.
+name: helm
+
+on:
+  workflow_call:
+    inputs:
+      charts-dir:
+        description: Directory searched (recursively) for Chart.yaml files.
+        type: string
+        default: charts
+      helm-version:
+        description: Helm CLI version.
+        type: string
+        default: v3.22.2
+      kubernetes-version:
+        description: Kubernetes version whose schemas the manifests are checked against.
+        type: string
+        default: "1.37.0"
+      kubeconform-version:
+        description: kubeconform module version.
+        type: string
+        default: v0.8.0
+      strict-lint:
+        description: Treat `helm lint` warnings as errors.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint / template / kubeconform
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CHARTS_DIR: ${{ inputs.charts-dir }}
+      K8S_VERSION: ${{ inputs.kubernetes-version }}
+      KUBECONFORM_VERSION: ${{ inputs.kubeconform-version }}
+      STRICT_LINT: ${{ inputs.strict-lint }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ inputs.helm-version }}
+
+      - name: Install kubeconform
+        run: |
+          go install "github.com/yannh/kubeconform/cmd/kubeconform@${KUBECONFORM_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Find charts
+        id: charts
+        run: |
+          charts=$(find "$CHARTS_DIR" -name Chart.yaml -not -path '*/charts/*/charts/*' -exec dirname {} \; | sort)
+          if [ -z "$charts" ]; then
+            echo "::error::no Chart.yaml found under $CHARTS_DIR"
+            exit 1
+          fi
+          echo "$charts"
+          {
+            echo "list<<EOF"
+            echo "$charts"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Add dependency repositories
+        env:
+          CHARTS: ${{ steps.charts.outputs.list }}
+        run: |
+          for chart in $CHARTS; do
+            yq '.dependencies[].repository' "$chart/Chart.yaml"
+          done | { grep -E '^https?://' || true; } | sort -u | while read -r url; do
+            name="dep-$(printf '%s' "$url" | sha256sum | cut -c1-8)"
+            helm repo add "$name" "$url"
+          done
+          helm repo update || true
+
+      - name: Lint, render and validate
+        env:
+          CHARTS: ${{ steps.charts.outputs.list }}
+        run: |
+          status=0
+          lint_flags=()
+          if [ "$STRICT_LINT" = "true" ]; then lint_flags+=(--strict); fi
+          for chart in $CHARTS; do
+            echo "::group::$chart"
+            if yq -e '.dependencies | length > 0' "$chart/Chart.yaml" >/dev/null 2>&1; then
+              helm dependency build "$chart" || status=1
+            fi
+            helm lint "${lint_flags[@]}" "$chart" || status=1
+            values_sets=("")
+            for f in "$chart"/ci/*-values.yaml; do
+              [ -e "$f" ] && values_sets+=("$f")
+            done
+            for values in "${values_sets[@]}"; do
+              args=()
+              label="default values"
+              if [ -n "$values" ]; then args=(-f "$values"); label="$values"; fi
+              echo "--- render with $label"
+              if ! helm template ci "$chart" "${args[@]}" > /tmp/rendered.yaml; then
+                status=1
+                continue
+              fi
+              kubeconform -strict -summary -ignore-missing-schemas \
+                -kubernetes-version "$K8S_VERSION" /tmp/rendered.yaml || status=1
+            done
+            echo "::endgroup::"
+          done
+          exit "$status"

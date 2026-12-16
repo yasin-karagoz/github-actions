@@ -1,0 +1,62 @@
+# Reusable workflow: Terraform format, validate and test.
+#
+# Runs without a backend and without cloud credentials, so it is safe on
+# pull requests from forks. Plans against real infrastructure belong in a
+# separate, environment-protected workflow.
+name: terraform
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory that holds the Terraform root module or module under test.
+        type: string
+        default: "."
+      terraform-version:
+        description: Terraform CLI version.
+        type: string
+        default: "1.17.3"
+      run-tests:
+        description: Run `terraform test` when *.tftest.hcl files exist.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: fmt / validate / test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform init
+        run: terraform init -backend=false -input=false
+
+      - name: terraform validate
+        run: terraform validate
+
+      - name: terraform test
+        if: inputs.run-tests
+        run: |
+          tests=$(find . -name '*.tftest.hcl' -not -path './.terraform/*')
+          if [ -n "$tests" ]; then
+            terraform test
+          else
+            echo "No *.tftest.hcl files; skipping terraform test."
+          fi

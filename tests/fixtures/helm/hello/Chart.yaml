@@ -1,0 +1,6 @@
+apiVersion: v2
+name: hello
+description: Fixture chart used by the self-test workflow.
+type: application
+version: 0.1.0
+appVersion: "1.12.0"

@@ -1,0 +1,15 @@
+image:
+  repository: traefik/whoami
+  tag: v1.12.0
+replicas: 1
+service:
+  port: 80
+resources:
+  requests:
+    cpu: 10m
+    memory: 16Mi
+  limits:
+    memory: 32Mi
+ingress:
+  enabled: false
+  host: hello.localhost
